@@ -1,38 +1,37 @@
 // Undervisited Radar: Rank the Next Roblox Breakout.
 //
-// Reads one JSON snapshot of Roblox game records (from stdin when piped,
-// otherwise from the first *.in file under $MAKEFUN_INPUT_DIR, default
-// /input) and writes a ranked shortlist of game ids, one per line, to
-// stdout and to the matching .out file under $MAKEFUN_OUTPUT_DIR
-// (default /output). Deterministic: no clock, no randomness, no network.
+// Offline, deterministic, stdlib-only. Reads one JSON snapshot of Roblox
+// game records from stdin (or from the first *.in / *.json file under
+// $MAKEFUN_INPUT_DIR, default /input) and writes a ranked shortlist of
+// game ids, one per line, to stdout (and to the matching .out file under
+// $MAKEFUN_OUTPUT_DIR, default /output, when that directory exists).
 //
-// Snapshot shape (field names are accepted in camelCase or snake_case):
+// Snapshot shape (camelCase or snake_case field names are accepted):
 //   a JSON array of games, or an object holding the array under games /
 //   snapshot / data / records / entries, or a map from id to game.
 // Each game carries: id, name, creator, totalVisits, favorites,
 // avgSessionLength, daysSinceRelease and dailyVisits (daily visits for
 // the last two weeks, oldest first).
 //
-// Scoring idea
-// ----------
+// Ranking idea
+// ------------
 // A game breaks out when it passes 100,000 total visits within the next
-// month. Only games below 25,000 total visits may be listed. The naive
-// signal (mean daily visits, or the biggest single day) is fooled by one
-// viral spike, so the forecast is built on the SUSTAINED rate instead:
-// the median of the most recent 7 days. A game is listed only when
-//   1. its sustained (median) daily rate alone would carry it to 100k
-//      in 30 days: total + 30 * median >= 100k, after damping by trend;
-//   2. at least half of the recent 7 days individually clear the daily
-//      rate the gap requires (it is up on most days, not one day);
-//   3. it is not collapsing: recent-week median >= 70% of prior-week
-//      median (when a prior week exists).
-// Ranking is by projected headroom, weighted by how consistently the
-// game clears its required rate, with small engagement multipliers from
-// the favorites rate and the average session length. When nothing
-// passes the gates the output is empty: a quiet week, or a week where
-// every spike is a one-day wonder, earns no picks rather than guesses.
+// month, and only games below 25,000 total visits may be listed. The
+// naive signals (mean daily visits, or the biggest single day) are
+// fooled by one viral spike, so the forecast is built on the SUSTAINED
+// rate: the median of the most recent 7 days. A game is listed only
+// when its sustained rate, damped by its week-over-week trend, would
+// still carry it to 100k in 30 days; when at least half of the recent
+// 7 days individually clear the daily rate the gap requires (it is up
+// on most days, not one day); and when it is not collapsing versus the
+// prior week. Ranking is by projected headroom, weighted by how
+// consistently the game clears its required rate, with small
+// engagement multipliers from the favorites rate and the average
+// session length. When nothing passes the gates the output is empty:
+// a quiet week, or a week where every spike is a one-day wonder, earns
+// no picks rather than guesses.
 
-import { readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const TARGET_TOTAL = 100000;
@@ -40,9 +39,7 @@ const ELIGIBLE_MAX_TOTAL = 25000;
 const HORIZON_DAYS = 30;
 const MAX_PICKS = 10;
 
-type Num = number;
-
-function asNumber(v: unknown): number | null {
+function num(v: unknown): number | null {
   if (typeof v === "number" && Number.isFinite(v)) return v;
   if (typeof v === "string" && v.trim() !== "") {
     const n = Number(v);
@@ -51,28 +48,28 @@ function asNumber(v: unknown): number | null {
   return null;
 }
 
-function pick(obj: Record<string, unknown>, names: string[]): unknown {
+function pickField(o: Record<string, unknown>, names: string[]): unknown {
   for (const n of names) {
-    if (obj[n] !== undefined && obj[n] !== null) return obj[n];
+    const v = o[n];
+    if (v !== undefined && v !== null) return v;
   }
   return undefined;
 }
 
-function asDailySeries(v: unknown): number[] | null {
+function dailySeries(v: unknown): number[] | null {
   if (Array.isArray(v)) {
     const out: number[] = [];
     for (const x of v) {
-      const n = asNumber(x);
+      const n = num(x);
       if (n !== null && n >= 0) out.push(n);
     }
     return out.length > 0 ? out : null;
   }
   if (v !== null && typeof v === "object") {
-    // A date-keyed map: take values in key order.
-    const keys = Object.keys(v as Record<string, unknown>).sort();
+    const rec = v as Record<string, unknown>;
     const out: number[] = [];
-    for (const k of keys) {
-      const n = asNumber((v as Record<string, unknown>)[k]);
+    for (const k of Object.keys(rec).sort()) {
+      const n = num(rec[k]);
       if (n !== null && n >= 0) out.push(n);
     }
     return out.length > 0 ? out : null;
@@ -94,42 +91,47 @@ interface Game {
   id: string;
   total: number;
   favorites: number | null;
-  sessionLength: number | null;
-  daysSinceRelease: number | null;
+  sessionMinutes: number | null;
+  ageDays: number | null;
   daily: number[] | null;
 }
 
-function normalizeGame(raw: unknown, fallbackId?: string): Game | null {
+function toGame(raw: unknown, fallbackId?: string): Game | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
-  const idRaw = pick(o, ["id", "gameId", "game_id", "universeId", "universe_id", "placeId", "place_id"]);
+  const idRaw = pickField(o, ["id", "gameId", "game_id", "universeId", "universe_id", "placeId", "place_id"]);
   let id: string | null = null;
   if (idRaw !== undefined && idRaw !== null && String(idRaw).trim() !== "") id = String(idRaw);
   else if (fallbackId !== undefined && fallbackId !== "") id = fallbackId;
   if (id === null) return null;
-  const total = asNumber(pick(o, ["totalVisits", "total_visits", "visits", "total", "visitCount", "visit_count"]));
+
+  const total = num(pickField(o, ["totalVisits", "total_visits", "visits", "total", "visitCount", "visit_count"]));
   if (total === null || total < 0) return null;
-  const favorites = asNumber(pick(o, ["favorites", "favourites", "favoriteCount", "favorite_count", "favs", "favCount"]));
-  const sessionLength = asNumber(pick(o, [
+
+  const favorites = num(pickField(o, ["favorites", "favourites", "favoriteCount", "favorite_count", "favs", "favCount"]));
+  const sessionRaw = num(pickField(o, [
     "avgSessionLength", "averageSessionLength", "average_session_length",
     "avg_session_length", "sessionLength", "session_length",
     "avgSessionMinutes", "averageSessionMinutes",
   ]));
-  const daysSinceRelease = asNumber(pick(o, [
+  // Units are ambiguous (seconds vs minutes): > 60 is read as seconds.
+  const sessionMinutes =
+    sessionRaw === null ? null : sessionRaw > 60 ? sessionRaw / 60 : sessionRaw;
+  const ageDays = num(pickField(o, [
     "daysSinceRelease", "days_since_release", "ageDays", "age_days", "daysOld", "age",
   ]));
-  const daily = asDailySeries(pick(o, [
+  const daily = dailySeries(pickField(o, [
     "dailyVisits", "daily_visits", "visitsLast14Days", "last14Days", "last_14_days",
     "dailyVisitsLast14Days", "daily", "history", "visitsByDay", "dailyVisits14",
   ]));
-  return { id, total, favorites, sessionLength, daysSinceRelease, daily };
+  return { id, total, favorites, sessionMinutes, ageDays, daily };
 }
 
-function extractGames(parsed: unknown): Game[] {
+function collectGames(parsed: unknown): Game[] {
   const games: Game[] = [];
   const seen = new Set<string>();
   const add = (raw: unknown, fallbackId?: string): void => {
-    const g = normalizeGame(raw, fallbackId);
+    const g = toGame(raw, fallbackId);
     if (g !== null && !seen.has(g.id)) {
       seen.add(g.id);
       games.push(g);
@@ -148,9 +150,8 @@ function extractGames(parsed: unknown): Game[] {
       }
     }
     // Map from id to record.
-    const keys = Object.keys(o).sort();
     let mapped = 0;
-    for (const k of keys) {
+    for (const k of Object.keys(o).sort()) {
       const before = games.length;
       add(o[k], k);
       if (games.length > before) mapped++;
@@ -164,16 +165,16 @@ function parseSnapshot(text: string): Game[] {
   const clean = text.replace(/^\uFEFF/, "").trim();
   if (clean === "") return [];
   try {
-    return extractGames(JSON.parse(clean));
+    return collectGames(JSON.parse(clean));
   } catch {
-    // Fall back to newline-delimited JSON: one game object per line.
+    // Newline-delimited JSON fallback: one game object per line.
     const games: Game[] = [];
     const seen = new Set<string>();
     for (const line of clean.split(/\r?\n/)) {
       const t = line.trim();
       if (t === "") continue;
       try {
-        const g = normalizeGame(JSON.parse(t));
+        const g = toGame(JSON.parse(t));
         if (g !== null && !seen.has(g.id)) {
           seen.add(g.id);
           games.push(g);
@@ -198,10 +199,10 @@ function scoreGame(g: Game): Scored | null {
   if (g.total >= ELIGIBLE_MAX_TOTAL) return null;
 
   // Sustained daily rate. With a daily series, use the median of the
-  // most recent 7 days (spike-proof). Without one, fall back to the
-  // lifetime average, but demand a wider margin below.
+  // most recent 7 days (a single spike cannot inflate a median). Without
+  // one, fall back to the lifetime average, but demand a wider margin.
   let sustained: number;
-  let recent: number[];
+  let recent: number[] = [];
   let prior: number[] | null = null;
   let hasSeries = false;
   if (g.daily !== null && g.daily.length > 0) {
@@ -211,9 +212,8 @@ function scoreGame(g: Game): Scored | null {
     prior = series.length > 7 ? series.slice(0, series.length - 7) : null;
     sustained = median(recent);
   } else {
-    const age = g.daysSinceRelease !== null && g.daysSinceRelease > 0 ? g.daysSinceRelease : 1;
+    const age = g.ageDays !== null && g.ageDays > 0 ? g.ageDays : 1;
     sustained = g.total / age;
-    recent = [];
   }
 
   const gap = TARGET_TOTAL - g.total;
@@ -244,9 +244,8 @@ function scoreGame(g: Game): Scored | null {
   // Gate 4 (series only): the required rate must be cleared on most
   // recent days, not carried by one spike.
   let consistency = 1;
-  let daysAbove = recent.length;
   if (hasSeries && recent.length > 0) {
-    daysAbove = 0;
+    let daysAbove = 0;
     for (const d of recent) if (d >= requiredDaily) daysAbove++;
     consistency = daysAbove / recent.length;
     const need = Math.max(2, Math.ceil(recent.length / 2));
@@ -259,14 +258,11 @@ function scoreGame(g: Game): Scored | null {
   let engagement = 1;
   if (g.favorites !== null && g.total > 0) {
     const favRate = clamp(g.favorites / g.total, 0, 0.2);
-    engagement = 0.85 + 0.15 * (favRate / 0.05 > 1 ? 1 : favRate / 0.05);
+    engagement = 0.85 + 0.15 * Math.min(favRate / 0.05, 1);
   }
   let sessionFactor = 1;
-  if (g.sessionLength !== null && g.sessionLength > 0) {
-    // Units are ambiguous (seconds vs minutes): > 60 is read as
-    // seconds, otherwise as minutes.
-    const minutes = g.sessionLength > 60 ? g.sessionLength / 60 : g.sessionLength;
-    sessionFactor = 0.7 + 0.3 * clamp(minutes / 8, 0, 1);
+  if (g.sessionMinutes !== null && g.sessionMinutes > 0) {
+    sessionFactor = 0.7 + 0.3 * clamp(g.sessionMinutes / 8, 0, 1);
   }
 
   const headroom = projected / TARGET_TOTAL;
@@ -314,7 +310,6 @@ function main(): void {
   const fromStdin = readStdinIfPiped();
   if (fromStdin !== null) {
     text = fromStdin;
-    outBase = "";
   } else {
     const fromFile = readInputFile();
     if (fromFile !== null) {
