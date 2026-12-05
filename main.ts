@@ -67,8 +67,17 @@ function dailySeries(v: unknown): number[] | null {
   }
   if (v !== null && typeof v === "object") {
     const rec = v as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    // Day keys are usually numeric ("1".."14"): sort them numerically so
+    // day 10 does not land before day 2 (lexicographic order would put
+    // the most-recent-7 window on the wrong days). Non-numeric keys keep
+    // plain lexicographic order.
+    const allNumeric = keys.length > 0 && keys.every((k) => k.trim() !== "" && Number.isFinite(Number(k)));
+    const sorted = allNumeric
+      ? keys.slice().sort((a, b) => Number(a) - Number(b))
+      : keys.sort();
     const out: number[] = [];
-    for (const k of Object.keys(rec).sort()) {
+    for (const k of sorted) {
       const n = num(rec[k]);
       if (n !== null && n >= 0) out.push(n);
     }
@@ -248,7 +257,12 @@ function scoreGame(g: Game): Scored | null {
     let daysAbove = 0;
     for (const d of recent) if (d >= requiredDaily) daysAbove++;
     consistency = daysAbove / recent.length;
-    const need = Math.max(2, Math.ceil(recent.length / 2));
+    // At least half the recent days must clear the required rate, but the
+    // bar can never exceed the number of days observed: with a 1-day
+    // series the old Math.max(2, ...) demanded 2 days above the rate and
+    // made the gate impossible to pass. For 3+ days this is unchanged
+    // (ceil(n/2), at least 2).
+    const need = Math.min(recent.length, Math.max(1, Math.ceil(recent.length / 2)));
     if (daysAbove < need) return null;
   }
 
